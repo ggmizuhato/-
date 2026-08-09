@@ -1678,6 +1678,7 @@ genMap(mulberry32(413));
 buildWorld();
 player.x=startX+0.5;player.y=startY+0.5;player.yaw=0.8;player.tYaw=0.8;
 setState('title');
+let needsRender=true,skipCount=0;
 function loop(ts){
   requestAnimationFrame(loop);
   const dt=Math.min(0.05,((ts-last)/1000)||0.016);
@@ -1700,8 +1701,7 @@ function loop(ts){
     render3D(dt);
     postDraw(dt);
   }else{
-    renderer.render(scene,camera);
-    postDraw(dt);
+    needsRender=false;
   }
   fxDraw();
   hudDraw(dt);
