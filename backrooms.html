@@ -203,7 +203,8 @@ class SmoothNoise{
   }
 }
 
-const RW=480,RH=270,MW=96,MH=96;
+const RW=480,RH=270,CHUNK_SIZE=32,RENDER_DIST=3;
+const MW=CHUNK_SIZE,MH=CHUNK_SIZE;
 const CEIL_H=2.6, WALL_H=2.8, LIGHT_H=2.5;
 let WALK_SP=1.2, RUN_SP=3;
 const STAM_MAX=300;
@@ -354,6 +355,7 @@ const wallPx=genWallPx(77,false),softPx=genWallPx(913,true),
       battPx=genBattPx(),elevPx=genElevPx(),scribPx=genScribblePx();
 
 /* ============ grid irradiance ============ */
+const WORLD_SCALE=1024;
 const gridData=new Float32Array(MW*MH);
 const lightGridTex=new THREE.DataTexture(gridData,MW,MH,THREE.RedFormat,THREE.FloatType);
 lightGridTex.magFilter=THREE.NearestFilter;
@@ -364,7 +366,8 @@ const gridUniforms={
   uGridGain:{value:dbg.gridGain},
   uGridRadius:{value:dbg.gridRadius},
   uGridColor:{value:new THREE.Color(dbg.lcolor)},
-  uLightH:{value:LIGHT_H}
+  uLightH:{value:LIGHT_H},
+  uChunkOffset:{value:new THREE.Vector3(0,0,0)}
 };
 const GRID_GLSL=
 `{
@@ -375,7 +378,8 @@ const GRID_GLSL=
   for( int pj=-2; pj<=2; pj++ ){
     for( int pi=-2; pi<=2; pi++ ){
       vec2 pc = vec2( ( pBase.x + float(pi) ) * 3.0 + 1.0, ( pBase.y + float(pj) ) * 3.0 + 1.0 );
-      float gI = texture2D( uLightGrid, ( pc + 0.5 ) / vec2( ${MW}.0, ${MH}.0 ) ).r;
+      vec2 gridUV = ( pc + 0.5 ) / vec2( ${MW}.0, ${MH}.0 );
+      float gI = texture2D( uLightGrid, gridUV ).r;
       if( gI > 0.001 ){
         vec2 gH = pc + 0.5 - vGridPos.xz;
         vec3 gV = vec3( gH.x, uLightH - vGridPos.y, gH.y );
@@ -443,162 +447,348 @@ let map,heightMap=new Float32Array(MW*MH).fill(CEIL_H),
     startX,startY,bottles=[],batts=[],puddles=[],chairs=[],elevators=[],
     lightCells=[],deadZones=[],deadZoneOf=null,footprints=[];
 const DX4=[1,-1,0,0],DY4=[0,0,1,-1];
-function genMap(R){
-  map=new Uint8Array(MW*MH).fill(0);
-  heightMap=new Float32Array(MW*MH).fill(CEIL_H);
-  bottles=[];batts=[];puddles=[];chairs=[];elevators=[];lightCells=[];deadZones=[];footprints=[];
-  deadZoneOf=new Int16Array(MW*MH).fill(-1);
-  for(let x=0;x<MW;x++){map[x]=1;map[(MH-1)*MW+x]=1;}
-  for(let y=0;y<MH;y++){map[y*MW]=1;map[y*MW+MW-1]=1;}
-  /* partition segments: more & longer => segmented rooms, not an open field */
-  for(let i=0;i<80;i++){
-    const horiz=R()<0.5;
-    const len=6+(R()*9|0);
-    const x0=2+(R()*(MW-4)|0),y0=2+(R()*(MH-4)|0);
+
+/* ============ infinite chunk system ============ */
+const chunks=new Map();
+const CHUNK_CACHE_SIZE=64;
+function getChunkKey(cx,cy){return `${cx},${cy}`;}
+function generateChunkData(cx,cy,R){
+  const cmap=new Uint8Array(MW*MH).fill(0);
+  const cheightMap=new Float32Array(MW*MH).fill(CEIL_H);
+  const cdeadZoneOf=new Int16Array(MW*MH).fill(-1);
+  const cbottles=[],cbatts=[],cpuddles=[],cchairs=[],celevators=[],clightCells=[],cdeadZones=[];
+  
+  for(let x=0;x<MW;x++){cmap[x]=1;cmap[(MH-1)*MW+x]=1;}
+  for(let y=0;y<MH;y++){cmap[y*MW]=1;cmap[y*MW+MW-1]=1;}
+  
+  const gx=cx*CHUNK_SIZE,gy=cy*CHUNK_SIZE;
+  const worldSeed=cx*73856093^cy*19349663^seed;
+  const cR=mulberry32(worldSeed);
+  
+  for(let i=0;i<60;i++){
+    const horiz=cR()<0.5;
+    const len=4+(cR()*7|0);
+    const x0=2+(cR()*(MW-4)|0),y0=2+(cR()*(MH-4)|0);
     for(let k=0;k<len;k++){
       const x=horiz?Math.min(MW-2,x0+k):x0;
       const y=horiz?y0:Math.min(MH-2,y0+k);
-      map[y*MW+x]=1;
+      cmap[y*MW+x]=1;
     }
   }
-  /* pillar grid: sparser (was too dense) */
-  let gy=4;
-  while(gy<MH-4){
-    let gx=4;
-    while(gx<MW-4){
-      if(R()<0.3){
-        const x=Math.max(2,Math.min(MW-3,gx+((R()*3|0)-1)));
-        const y=Math.max(2,Math.min(MH-3,gy+((R()*3|0)-1)));
-        if(map[y*MW+x]===0)map[y*MW+x]=1;
+  
+  let pgy=4;
+  while(pgy<MH-4){
+    let pgx=4;
+    while(pgx<MW-4){
+      if(cR()<0.25){
+        const px=Math.max(2,Math.min(MW-3,pgx+((cR()*3|0)-1)));
+        const py=Math.max(2,Math.min(MH-3,pgy+((cR()*3|0)-1)));
+        if(cmap[py*MW+px]===0)cmap[py*MW+px]=1;
       }
-      gx+=7+(R()*4|0);
+      pgx+=7+(cR()*4|0);
     }
-    gy+=7+(R()*4|0);
+    pgy+=7+(cR()*4|0);
   }
-  /* start near center on open floor */
-  startX=MW>>1;startY=MH>>1;
-  outer0:
-  for(let r=0;r<MW;r++){
-    for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){
-      const x=startX+dx,y=startY+dy;
-      if(x>0&&y>0&&x<MW-1&&y<MH-1&&map[y*MW+x]===0){startX=x;startY=y;break outer0;}
-    }
-  }
-  /* connectivity: punch doorways through any sealing partition */
-  for(let guard=0;guard<60;guard++){
-    const seen=new Uint8Array(MW*MH),q=[startY*MW+startX];seen[q[0]]=1;let head=0;
+  
+  for(let guard=0;guard<40;guard++){
+    const seen=new Uint8Array(MW*MH),q=[32*MW+32];seen[q[0]]=1;let head=0;
     while(head<q.length){
-      const c=q[head++],cx=c%MW,cy=(c/MW)|0;
+      const c=q[head++],ccx=c%MW,ccy=(c/MW)|0;
       for(let d=0;d<4;d++){
-        const nx=cx+DX4[d],ny=cy+DY4[d];
+        const nx=ccx+DX4[d],ny=ccy+DY4[d];
         if(nx<0||ny<0||nx>=MW||ny>=MH)continue;
         const ni=ny*MW+nx;
-        if(map[ni]===0&&!seen[ni]){seen[ni]=1;q.push(ni);}
+        if(cmap[ni]===0&&!seen[ni]){seen[ni]=1;q.push(ni);}
       }
     }
     let unseen=false;
-    for(let i=0;i<MW*MH;i++)if(map[i]===0&&!seen[i]){unseen=true;break;}
+    for(let i=0;i<MW*MH;i++)if(cmap[i]===0&&!seen[i]){unseen=true;break;}
     if(!unseen)break;
     let changed=false;
     for(let y=1;y<MH-1;y++)for(let x=1;x<MW-1;x++){
-      const i=y*MW+x;if(map[i]!==1)continue;
+      const i=y*MW+x;if(cmap[i]!==1)continue;
       let seenSide=false,unseenSide=false;
       for(let d=0;d<4;d++){
         const ni=(y+DY4[d])*MW+(x+DX4[d]);
-        if(map[ni]!==0)continue;
+        if(cmap[ni]!==0)continue;
         if(seen[ni])seenSide=true;else unseenSide=true;
       }
-      if(seenSide&&unseenSide){map[i]=0;changed=true;}
+      if(seenSide&&unseenSide){cmap[i]=0;changed=true;}
     }
     if(!changed)break;
   }
-  /* hidden pockets: small walled rooms with one soft (noclip) door */
-  for(let i=0;i<6;i++){
-    for(let t=0;t<250;t++){
-      const w=4+(R()*3|0),h=4+(R()*3|0);
-      const x=2+(R()*(MW-w-2)|0),y=2+(R()*(MH-h-2)|0);
+  
+  for(let i=0;i<4;i++){
+    for(let t=0;t<200;t++){
+      const w=4+(cR()*3|0),h=4+(cR()*3|0);
+      const x=2+(cR()*(MW-w-2)|0),y=2+(cR()*(MH-h-2)|0);
       let ok=true;
-      for(let yy=y-1;yy<=y+h&&ok;yy++)for(let xx=x-1;xx<=x+w&&ok;xx++)if(map[yy*MW+xx]!==0)ok=false;
+      for(let yy=y-1;yy<=y+h&&ok;yy++)for(let xx=x-1;xx<=x+w&&ok;xx++)if(cmap[yy*MW+xx]!==0)ok=false;
       if(!ok)continue;
-      for(let xx=x;xx<x+w;xx++){map[y*MW+xx]=1;map[(y+h-1)*MW+xx]=1;}
-      for(let yy=y;yy<y+h;yy++){map[yy*MW+x]=1;map[yy*MW+x+w-1]=1;}
-      const dxx=x+1+(R()*(w-2)|0);
-      map[y*MW+dxx]=2;
-      bottles.push({x:x+(w>>1)+0.5,y:y+(h>>1)+0.5,t:false});
+      for(let xx=x;xx<x+w;xx++){cmap[y*MW+xx]=1;cmap[(y+h-1)*MW+xx]=1;}
+      for(let yy=y;yy<y+h;yy++){cmap[yy*MW+x]=1;cmap[yy*MW+x+w-1]=1;}
+      const dxx=x+1+(cR()*(w-2)|0);
+      cmap[y*MW+dxx]=2;
+      cbottles.push({x:x+(w>>1)+0.5,y:y+(h>>1)+0.5,t:false});
       break;
     }
   }
-  /* a few soft shortcut walls */
+  
   let sc=0,tries=0;
-  while(sc<8&&tries++<2500){
-    const x=2+(R()*(MW-4)|0),y=2+(R()*(MH-4)|0),i=y*MW+x;
-    if(map[i]!==1)continue;
-    const h=map[i-1]===0&&map[i+1]===0,v=map[i-MW]===0&&map[i+MW]===0;
+  while(sc<5&&tries++<2000){
+    const x=2+(cR()*(MW-4)|0),y=2+(cR()*(MH-4)|0),i=y*MW+x;
+    if(cmap[i]!==1)continue;
+    const h=cmap[i-1]===0&&cmap[i+1]===0,v=cmap[i-MW]===0&&cmap[i+MW]===0;
     if(!h&&!v)continue;
     let adj=false;
-    outer:
-    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++)if(map[(y+dy)*MW+x+dx]===2){adj=true;break outer;}
+    outerS:
+    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++)if(cmap[(y+dy)*MW+x+dx]===2){adj=true;break outerS;}
     if(adj)continue;
-    map[i]=2;sc++;
+    cmap[i]=2;sc++;
   }
-  /* scattered bottles */
+  
   let placed=0;tries=0;
-  while(placed<12&&tries++<3000){
-    const x=2+(R()*(MW-4)|0),y=2+(R()*(MH-4)|0);
-    if(map[y*MW+x]!==0)continue;
-    if(Math.abs(x-startX)+Math.abs(y-startY)<6)continue;
-    bottles.push({x:x+0.5,y:y+0.5,t:false});placed++;
+  while(placed<8&&tries++<2000){
+    const x=2+(cR()*(MW-4)|0),y=2+(cR()*(MH-4)|0);
+    if(cmap[y*MW+x]!==0)continue;
+    cbottles.push({x:x+0.5,y:y+0.5,t:false});placed++;
   }
-  for(let r=3;r<10;r++){
-    let done=false;
-    for(let a=0;a<16&&!done;a++){
-      const x=startX+Math.round(Math.cos(a/16*6.283)*r),y=startY+Math.round(Math.sin(a/16*6.283)*r);
-      if(x>0&&y>0&&x<MW-1&&y<MH-1&&map[y*MW+x]===0){bottles.push({x:x+0.5,y:y+0.5,t:false});done=true;}
-    }
-    if(done)break;
+  
+  for(let i=0;i<2;i++){
+    const w=6+(cR()*6|0),h=6+(cR()*6|0);
+    const x=2+(cR()*(MW-w-4)|0),y=2+(cR()*(MH-h-4)|0);
+    const z={x0:x,x1:x+w,y0:y,y1:y+h,t:2+cR()*6,burst:0,on:false,zi:cdeadZones.length};
+    cdeadZones.push(z);
+    for(let yy=y;yy<y+h;yy++)for(let xx=x;xx<x+w;xx++)if(cmap[yy*MW+xx]===0)cdeadZoneOf[yy*MW+xx]=z.zi;
   }
-  /* dead-light zones (flickering) */
-  for(let i=0;i<3;i++){
-    const w=6+(R()*6|0),h=6+(R()*6|0);
-    const x=2+(R()*(MW-w-4)|0),y=2+(R()*(MH-h-4)|0);
-    const z={x0:x,x1:x+w,y0:y,y1:y+h,t:2+R()*6,burst:0,on:false,zi:deadZones.length};
-    deadZones.push(z);
-    for(let yy=y;yy<y+h;yy++)for(let xx=x;xx<x+w;xx++)if(map[yy*MW+xx]===0)deadZoneOf[yy*MW+xx]=z.zi;
-  }
-  /* dense regular light grid */
+  
   for(let y=1;y<MH-1;y++)for(let x=1;x<MW-1;x++){
-    if(map[y*MW+x]===0&&(x%3===1)&&(y%3===1)&&R()<0.95)
-      lightCells.push({x,y,h:heightMap[y*MW+x],dead:deadZoneOf[y*MW+x]>=0});
+    if(cmap[y*MW+x]===0&&(x%3===1)&&(y%3===1)&&cR()<0.9)
+      clightCells.push({x,y,h:cheightMap[y*MW+x],dead:cdeadZoneOf[y*MW+x]>=0});
   }
-  /* moist carpet puddles */
-  for(let i=0;i<30;i++){
-    const x=2+(R()*(MW-4)|0),y=2+(R()*(MH-4)|0);
-    if(map[y*MW+x]!==0)continue;
-    puddles.push({x:x+0.5,y:y+0.5,r:0.6+R()*1.0});
+  
+  for(let i=0;i<20;i++){
+    const x=2+(cR()*(MW-4)|0),y=2+(cR()*(MH-4)|0);
+    if(cmap[y*MW+x]!==0)continue;
+    cpuddles.push({x:x+0.5,y:y+0.5,r:0.6+cR()*1.0});
   }
-  /* sparse props */
-  for(let i=0;i<3;i++){
-    const x=2+(R()*(MW-4)|0),y=2+(R()*(MH-4)|0);
-    if(map[y*MW+x]!==0)continue;
-    if(Math.abs(x-startX)+Math.abs(y-startY)<4)continue;
-    chairs.push({x:x+0.5,y:y+0.5,ry:R()*6.28});
+  
+  for(let i=0;i<2;i++){
+    const x=2+(cR()*(MW-4)|0),y=2+(cR()*(MH-4)|0);
+    if(cmap[y*MW+x]!==0)continue;
+    cchairs.push({x:x+0.5,y:y+0.5,ry:cR()*6.28});
   }
+  
   let ev=0,sb=0;
-  for(let y=2;y<MH-2&&ev<2;y++)for(let x=2;x<MW-2&&ev<2;x++){
+  for(let y=2;y<MH-2&&ev<1;y++)for(let x=2;x<MW-2&&ev<1;x++){
     const i=y*MW+x;
-    if(map[i]!==1)continue;
-    if(map[i+1]===0&&R()<0.5){elevators.push({x:x+0.98,y:y+0.5,face:0,seen:false});ev++;
-      if(R()<0.7&&map[i+2]===0){elevators.push({x:x+1.02,y:y+0.5,face:2,phone:true});}
-    }
+    if(cmap[i]!==1)continue;
+    if(cmap[i+1]===0&&cR()<0.4){celevators.push({x:x+0.98,y:y+0.5,face:0,seen:false});ev++;}
   }
-  for(let y=2;y<MH-2&&sb<2;y++)for(let x=2;x<MW-2&&sb<2;x++){
+  for(let y=2;y<MH-2&&sb<1;y++)for(let x=2;x<MW-2&&sb<1;x++){
     const i=y*MW+x;
-    if(map[i]===1&&map[i+1]===0&&R()<0.3){elevators.push({x:x+0.97,y:y+0.5,face:0,scrib:true});sb++;}
+    if(cmap[i]===1&&cmap[i+1]===0&&cR()<0.2){celevators.push({x:x+0.97,y:y+0.5,face:0,scrib:true});sb++;}
   }
+  
+  return {map:cmap,heightMap:cheightMap,deadZoneOf:cdeadZoneOf,bottles:cbottles,batts:cbatts,puddles:cpuddles,chairs:cchairs,elevators:celevators,lightCells:clightCells,deadZones:cdeadZones,cx,cy};
 }
 
 /* ============ world building ============ */
 let worldGroup=null;const worldGeos=[];
+const chunkMeshes=new Map();
+
+function buildChunk(cx,cy){
+  const key=getChunkKey(cx,cy);
+  if(chunkMeshes.has(key))return chunkMeshes.get(key);
+  
+  const chunkData=generateChunkData(cx,cy,mulberry32(seed));
+  const {map:cmap,heightMap:cheightMap,deadZoneOf:cdeadZoneOf,bottles:cbottles,batts:cbatts,puddles:cpuddles,chairs:cchairs,elevators:celevators,lightCells:clightCells,deadZones:cdeadZones}=chunkData;
+  
+  const group=new THREE.Group();
+  group.position.set(cx*CHUNK_SIZE,0,cy*CHUNK_SIZE);
+  
+  carpetTexT.repeat.set(MW,MH);
+  const floorGeo=new THREE.PlaneGeometry(MW,MH);
+  worldGeos.push(floorGeo);
+  const floor=new THREE.Mesh(floorGeo,carpetMat);
+  floor.rotation.x=-Math.PI/2;floor.position.set(MW/2,0,MH/2);
+  group.add(floor);
+  
+  const cPos=[],cUv=[],cIdx=[];let cvi=0;
+  const openH=(x,y)=>{
+    if(x<0||y<0||x>=MW||y>=MH)return null;
+    return cmap[y*MW+x]===0?cheightMap[y*MW+x]:null;
+  };
+  const pushQuad=(v0,v1,v2,v3)=>{
+    cPos.push(v0[0],v0[1],v0[2], v1[0],v1[1],v1[2], v2[0],v2[1],v2[2], v3[0],v3[1],v3[2]);
+    cUv.push(0,0, 1,0, 1,1, 0,1);
+    cIdx.push(cvi,cvi+1,cvi+2, cvi,cvi+2,cvi+3);
+    cvi+=4;
+  };
+  for(let y=0;y<MH;y++)for(let x=0;x<MW;x++){
+    if(cmap[y*MW+x]!==0)continue;
+    const h=cheightMap[y*MW+x];
+    pushQuad([x,h,y],[x+1,h,y],[x+1,h,y+1],[x,h,y+1]);
+    const hr=openH(x+1,y);
+    if(hr!==null&&Math.abs(hr-h)>1e-4)
+      pushQuad([x+1,h,y],[x+1,h,y+1],[x+1,hr,y+1],[x+1,hr,y]);
+    const hd=openH(x,y+1);
+    if(hd!==null&&Math.abs(hd-h)>1e-4)
+      pushQuad([x,h,y+1],[x+1,h,y+1],[x+1,hd,y+1],[x,hd,y+1]);
+  }
+  const ceilGeo=new THREE.BufferGeometry();
+  ceilGeo.setAttribute('position',new THREE.Float32BufferAttribute(cPos,3));
+  ceilGeo.setAttribute('uv',new THREE.Float32BufferAttribute(cUv,2));
+  ceilGeo.setIndex(cIdx);
+  ceilGeo.computeVertexNormals();
+  worldGeos.push(ceilGeo);
+  group.add(new THREE.Mesh(ceilGeo,ceilMat));
+  
+  const mkPanels=(list,mat,off)=>{
+    const pPos=[],pUv=[],pIdx=[];let pvi=0;
+    for(const c of list){
+      const h=c.h-off,x=c.x,y=c.y;
+      pPos.push(x,h,y, x+1,h,y, x+1,h,y+1, x,h,y+1);
+      pUv.push(0,0, 1,0, 1,1, 0,1);
+      pIdx.push(pvi,pvi+1,pvi+2, pvi,pvi+2,pvi+3);
+      pvi+=4;
+    }
+    if(!pIdx.length)return;
+    const g=new THREE.BufferGeometry();
+    g.setAttribute('position',new THREE.Float32BufferAttribute(pPos,3));
+    g.setAttribute('uv',new THREE.Float32BufferAttribute(pUv,2));
+    g.setIndex(pIdx);
+    g.computeVertexNormals();
+    worldGeos.push(g);
+    group.add(new THREE.Mesh(g,mat));
+  };
+  mkPanels(clightCells.filter(c=>!c.dead),panelMat,0.06);
+  mkPanels(clightCells.filter(c=>c.dead),panelOffMat,0.06);
+  
+  const wallsList=[],softList=[];
+  for(let y=0;y<MH;y++)for(let x=0;x<MW;x++){
+    const cell=cmap[y*MW+x];
+    if(cell===0)continue;
+    let nearOpen=false;
+    for(let dy=-1;dy<=1&&!nearOpen;dy++)for(let dx=-1;dx<=1;dx++){
+      const nx=x+dx,ny=y+dy;
+      if(nx<0||ny<0||nx>=MW||ny>=MH)continue;
+      if(cmap[ny*MW+nx]===0){nearOpen=true;break;}
+    }
+    if(!nearOpen)continue;
+    if(cell===2)softList.push(y*MW+x);else wallsList.push(y*MW+x);
+  }
+  const m4=new THREE.Matrix4();
+  const walls=new THREE.InstancedMesh(wallGeo,wallMat,wallsList.length);
+  wallsList.forEach((i,k)=>{m4.setPosition((i%MW)+0.5,WALL_H/2,((i/MW)|0)+0.5);walls.setMatrixAt(k,m4);});
+  group.add(walls);
+  const softs=new THREE.InstancedMesh(wallGeo,softMat,softList.length);
+  softList.forEach((i,k)=>{m4.setPosition((i%MW)+0.5,WALL_H/2,((i/MW)|0)+0.5);softs.setMatrixAt(k,m4);});
+  group.add(softs);
+  
+  for(const p of cpuddles){
+    const g=new THREE.CircleGeometry(p.r,12);
+    worldGeos.push(g);
+    const m=new THREE.Mesh(g,puddleMat);
+    m.rotation.x=-Math.PI/2;m.position.set(p.x,0.02,p.y);
+    group.add(m);
+  }
+  
+  const chairMat=new THREE.MeshStandardMaterial({color:0xd8d6cc,roughness:0.6});
+  for(const c of cchairs){
+    const grp=new THREE.Group();
+    const seat=new THREE.Mesh(new THREE.BoxGeometry(0.5,0.07,0.5),chairMat);seat.position.y=0.45;
+    const back=new THREE.Mesh(new THREE.BoxGeometry(0.5,0.55,0.06),chairMat);back.position.set(0,0.75,-0.22);
+    grp.add(seat,back);
+    for(const[lx,lz]of[[-0.22,-0.22],[0.22,-0.22],[-0.22,0.22],[0.22,0.22]]){
+      const leg=new THREE.Mesh(new THREE.BoxGeometry(0.05,0.45,0.05),chairMat);
+      leg.position.set(lx,0.22,lz);grp.add(leg);
+    }
+    grp.position.set(c.x,0,c.y);grp.rotation.y=c.ry;
+    group.add(grp);
+  }
+  
+  for(const e of celevators){
+    if(e.scrib){
+      const g=new THREE.PlaneGeometry(0.8,0.8);
+      worldGeos.push(g);
+      const m=new THREE.Mesh(g,new THREE.MeshBasicMaterial({map:scribTexT,transparent:true,alphaTest:0.2}));
+      m.position.set(e.x,1.2,e.y);m.rotation.y=Math.PI/2;
+      group.add(m);
+      continue;
+    }
+    const g=new THREE.PlaneGeometry(0.95,2.2);
+    worldGeos.push(g);
+    const m=new THREE.Mesh(g,new THREE.MeshStandardMaterial({map:elevTexT,roughness:0.5,metalness:0.4}));
+    m.position.set(e.x,1.1,e.y);
+    m.rotation.y=e.face===0?Math.PI/2:-Math.PI/2;
+    group.add(m);
+  }
+  
+  for(const b of cbottles){
+    if(b.t)continue;
+    const sp=new THREE.Sprite(bottleMat);
+    sp.scale.set(0.15,0.3,1);
+    sp.position.set(b.x,0.15,b.y);
+    b.sprite=sp;
+    group.add(sp);
+  }
+  
+  for(let i=0;i<4;i++){
+    const x=2+(Math.random()*(MW-4)|0),y=2+(Math.random()*(MH-4)|0);
+    if(cmap[y*MW+x]!==0)continue;
+    cbatts.push({x:x+0.5,y:y+0.5,t:false});
+  }
+  for(const b of cbatts){
+    const sp=new THREE.Sprite(battMat);
+    sp.scale.set(0.14,0.21,1);
+    sp.position.set(b.x,0.1,b.y);
+    b.sprite=sp;
+    group.add(sp);
+  }
+  
+  scene.add(group);
+  chunkMeshes.set(key,{group,chunkData});
+  return chunkMeshes.get(key);
+}
+
+function updateChunks(){
+  const px=player.x|0,py=player.y|0;
+  const pcx=Math.floor(px/CHUNK_SIZE),pcy=Math.floor(py/CHUNK_SIZE);
+  
+  const needed=new Set();
+  for(let dx=-RENDER_DIST;dx<=RENDER_DIST;dx++){
+    for(let dy=-RENDER_DIST;dy<=RENDER_DIST;dy++){
+      const cx=pcx+dx,cy=pcy+dy;
+      if(Math.abs(dx)+Math.abs(dy)>RENDER_DIST+1)continue;
+      needed.add(getChunkKey(cx,cy));
+      if(!chunkMeshes.has(getChunkKey(cx,cy))){
+        buildChunk(cx,cy);
+      }
+    }
+  }
+  
+  const toRemove=[];
+  for(const[key,value]of chunkMeshes){
+    if(!needed.has(key)){
+      toRemove.push(key);
+    }
+  }
+  
+  for(const key of toRemove){
+    const cm=chunkMeshes.get(key);
+    scene.remove(cm.group);
+    chunkMeshes.delete(key);
+  }
+  
+  while(chunkMeshes.size>CHUNK_CACHE_SIZE){
+    const oldest=chunkMeshes.keys().next().value;
+    const cm=chunkMeshes.get(oldest);
+    scene.remove(cm.group);
+    chunkMeshes.delete(oldest);
+  }
+}
+
 function buildWorld(){
   if(worldGroup){
     scene.remove(worldGroup);
@@ -745,21 +935,28 @@ function buildWorld(){
     worldGroup.add(sp);
   }
   scene.add(worldGroup);
-  updateGrid();
+  updateChunks();
 }
 function updateGrid(){
   gridData.fill(0);
   const amp=dbg.shimAmp,spd=dbg.shimSpd;
-  for(const z of deadZones){
+  
+  const px=player.x|0,py=player.y|0;
+  const {cx,cy}=getChunkAt(px,py);
+  const pChunkKey=getChunkKey(cx,cy);
+  const pChunk=chunkMeshes.get(pChunkKey);
+  if(!pChunk)return;
+  
+  for(const z of pChunk.chunkData.deadZones){
     z.t-=1/60;
     if(z.t<=0){z.t=3+Math.random()*8;z.burst=0.4+Math.random()*0.9;}
     if(z.burst>0){z.burst-=1/60;z.on=Math.random()<0.55;}else z.on=false;
   }
-  for(let i=0;i<lightCells.length;i++){
-    const c=lightCells[i];
+  for(let i=0;i<pChunk.chunkData.lightCells.length;i++){
+    const c=pChunk.chunkData.lightCells[i];
     const ci=c.y*MW+c.x;
     if(c.dead){
-      const z=deadZones[deadZoneOf[ci]];
+      const z=pChunk.chunkData.deadZones[pChunk.chunkData.deadZoneOf[ci]];
       gridData[ci]=(z&&z.on)?0.22:0;
     }else{
       gridData[ci]=Math.max(0,1-amp+amp*Math.sin(time*spd+i*0.37));
@@ -841,18 +1038,23 @@ function initAudio(){
 }
 function roomOpenness(){
   const sx=player.x|0,sy=player.y|0;
-  if(sx<0||sy<0||sx>=MW||sy>=MH)return 0.3;
-  const seen=new Uint8Array(MW*MH),q=[sy*MW+sx];seen[q[0]]=1;
+  const {cx,cy}=getChunkAt(sx,sy);
+  const chunkKey=getChunkKey(cx,cy);
+  const chunk=chunkMeshes.get(chunkKey);
+  if(!chunk)return 0.3;
+  
+  const {lx,lz}=getLocalInChunk(sx,sy);
+  const seen=new Uint8Array(MW*MH),q=[lz*MW+lx];seen[q[0]]=1;
   let head=0,count=0;
   while(head<q.length&&count<70){
     const c=q[head++];count++;
-    const cx=c%MW,cy=(c/MW)|0;
-    if(Math.abs(cx-sx)+Math.abs(cy-sy)>=7)continue;
+    const clx=c%MW,cly=(c/MW)|0;
+    if(Math.abs(clx-lx)+Math.abs(cly-lz)>=7)continue;
     for(let d=0;d<4;d++){
-      const nx=cx+DX4[d],ny=cy+DY4[d];
+      const nx=clx+DX4[d],ny=cly+DY4[d];
       if(nx<0||ny<0||nx>=MW||ny>=MH)continue;
       const ni=ny*MW+nx;
-      if(map[ni]===0&&!seen[ni]){seen[ni]=1;q.push(ni);}
+      if(chunk.chunkData.map[ni]===0&&!seen[ni]){seen[ni]=1;q.push(ni);}
     }
   }
   return Math.min(1,count/60);
@@ -1063,18 +1265,37 @@ function tapeStop(){
 }
 
 /* ============ collision ============ */
+function getChunkAt(wx,wz){
+  return {cx:Math.floor(wx/CHUNK_SIZE),cy:Math.floor(wz/CHUNK_SIZE)};
+}
+function getLocalInChunk(wx,wz){
+  return {lx:((wx%CHUNK_SIZE)+CHUNK_SIZE)%CHUNK_SIZE,lz:((wz%CHUNK_SIZE)+CHUNK_SIZE)%CHUNK_SIZE};
+}
 function blockedP(x,y){
   const r=dbg.radius;
+  const {cx,cy}=getChunkAt(x,y);
+  const chunkKey=getChunkKey(cx,cy);
+  const chunk=chunkMeshes.get(chunkKey);
+  if(!chunk)return false;
+  
+  const {lx,lz}=getLocalInChunk(x,y);
   for(let dy=-1;dy<=1;dy+=2)for(let dx=-1;dx<=1;dx+=2){
-    const cx=(x+dx*r)|0,cy=(y+dy*r)|0;
-    if(cx<0||cy<0||cx>=MW||cy>=MH)return true;
-    const c=map[cy*MW+cx];
+    const cx_l=(lx+dx*r)|0,cy_l=(lz+dy*r)|0;
+    if(cx_l<0||cy_l<0||cx_l>=MW||cy_l>=MH)return true;
+    const c=chunk.chunkData.map[cy_l*MW+cx_l];
     if(c===1)return true;
     if(c===2&&!softPass)return true;
   }
-  for(const c of chairs){
-    const dx=x-c.x,dy=y-c.y;
-    if(dx*dx+dy*dy<0.35*0.35)return true;
+  
+  const px=player.x|0,py=player.y|0;
+  const pChunkKey=getChunkKey(getChunkAt(px,py).cx,getChunkAt(px,py).cy);
+  const pChunk=chunkMeshes.get(pChunkKey);
+  if(pChunk){
+    for(const c of pChunk.chunkData.chairs){
+      const worldCx=c.x+cx*CHUNK_SIZE,worldCy=c.y+cy*CHUNK_SIZE;
+      const dx=x-worldCx,dy=y-worldCy;
+      if(dx*dx+dy*dy<0.35*0.35)return true;
+    }
   }
   return false;
 }
@@ -1191,22 +1412,31 @@ function updateNerve(dt){
   if(nerve<=0){nerve=0;die('YOUR NERVE GAVE OUT','the hum was always inside you.');}
 }
 function updatePickups(dt){
-  for(const b of bottles){
-    if(b.t)continue;
-    const dx=b.x-player.x,dy=b.y-player.y;
-    if(dx*dx+dy*dy<0.32&&water<4){
-      b.t=true;water++;pickupSfx();msg('ALMOND WATER +1 · [E] TO DRINK');
-      if(b.sprite&&worldGroup)worldGroup.remove(b.sprite);
+  const {cx,cy}=getChunkAt(player.x|0,player.y|0);
+  const pChunkKey=getChunkKey(cx,cy);
+  const pChunk=chunkMeshes.get(pChunkKey);
+  
+  if(pChunk){
+    for(const b of pChunk.chunkData.bottles){
+      if(b.t)continue;
+      const worldBx=b.x+cx*CHUNK_SIZE,worldBy=b.y+cy*CHUNK_SIZE;
+      const dx=worldBx-player.x,dy=worldBy-player.y;
+      if(dx*dx+dy*dy<0.32&&water<4){
+        b.t=true;water++;pickupSfx();msg('ALMOND WATER +1 · [E] TO DRINK');
+        if(b.sprite)pChunk.group.remove(b.sprite);
+      }
+    }
+    for(const b of pChunk.chunkData.batts){
+      if(b.t)continue;
+      const worldBx=b.x+cx*CHUNK_SIZE,worldBy=b.y+cy*CHUNK_SIZE;
+      const dx=worldBx-player.x,dy=worldBy-player.y;
+      if(dx*dx+dy*dy<0.32&&battery<99){
+        b.t=true;battery=Math.min(100,battery+40);pickupSfx();msg('BATTERY +40%');
+        if(b.sprite)pChunk.group.remove(b.sprite);
+      }
     }
   }
-  for(const b of batts){
-    if(b.t)continue;
-    const dx=b.x-player.x,dy=b.y-player.y;
-    if(dx*dx+dy*dy<0.32&&battery<99){
-      b.t=true;battery=Math.min(100,battery+40);pickupSfx();msg('BATTERY +40%');
-      if(b.sprite&&worldGroup)worldGroup.remove(b.sprite);
-    }
-  }
+  
   for(const f of footprints)f.t-=dt;
   for(let i=footprints.length-1;i>=0;i--){
     if(footprints[i].t<=0){
@@ -1693,6 +1923,7 @@ function loop(ts){
   }else if(state==='play'){
     time+=dt;
     updatePlayer(dt);
+    updateChunks();
     updateNerve(dt);
     updatePickups(dt);
     updateAmbient(dt);
